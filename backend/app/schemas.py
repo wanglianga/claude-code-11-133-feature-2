@@ -86,3 +86,84 @@ class OperationQueryResponse(BaseModel):
     kind: str
     status_code: int
     response: dict | list | None = None
+
+
+# ---------------------------------------------------------------------------
+# 共同空闲建议（feature-2）
+# ---------------------------------------------------------------------------
+
+class PenaltyTierIn(BaseModel):
+    """单人罚分区间：按其源时区本地开始的当日分钟命中，半开 [start_min,end_min)。"""
+
+    start_min: int = Field(ge=0, le=1439)
+    end_min: int = Field(ge=1, le=1440)
+    penalty: int = Field(default=0, ge=0, le=100000)
+
+
+class WorkIntervalIn(BaseModel):
+    """源时区本地工作区间；只给 start 日期/分钟且 end_min<=start_min 时按跨午夜处理。"""
+
+    start_date: str = Field(min_length=8, max_length=10)
+    start_min: int = Field(ge=0, lt=1440)
+    end_date: str | None = Field(default=None, min_length=8, max_length=10)
+    end_min: int = Field(ge=0, lt=1440)
+    # 端点反解出现两解时，本人明确的早/晚策略（或显式 utc_min）；零解仍待核。
+    start_choice: Literal["earlier", "later"] | int | None = None
+    end_choice: Literal["earlier", "later"] | int | None = None
+
+
+class ParticipantIn(BaseModel):
+    client_key: str | None = Field(default=None, max_length=64)
+    user_id: int | None = None
+    grant_id: int | None = None
+    label: str = Field(min_length=1, max_length=128)
+    source_zone_id: str = Field(min_length=1, max_length=64)
+    work_intervals: list[WorkIntervalIn] = Field(min_length=1, max_length=20)
+    penalty_table: list[PenaltyTierIn] = Field(default_factory=list, max_length=40)
+
+
+class SchedRequestCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    search_start_utc_min: int
+    search_end_utc_min: int
+    duration_min: int = Field(gt=0, le=100000)
+    grid_min: int = Field(gt=0, le=1440)
+    top_n: int = Field(default=10, ge=1, le=100)
+    require_full_coverage: bool = False
+    participants: list[ParticipantIn] = Field(min_length=1, max_length=12)
+
+
+class SchedSuggestBody(BaseModel):
+    top_n: int | None = Field(default=None, ge=1, le=100)
+    require_full_coverage: bool | None = None
+
+
+class GrantCreate(BaseModel):
+    """授权由授权人（当前登录同事）发起，指定被授权组织者的用户名或 id。"""
+
+    grantee_username: str | None = Field(default=None, max_length=64)
+    grantee_id: int | None = None
+
+
+class BusyBlockCreate(BaseModel):
+    start_utc_min: int
+    end_utc_min: int
+    segment_key: str | None = Field(default=None, max_length=80)
+
+
+class BusyCoverageUpdate(BaseModel):
+    coverage_start_utc_min: int | None = None
+    coverage_end_utc_min: int | None = None
+
+
+class DraftCreate(BaseModel):
+    suggestion_id: int
+    start_utc_min: int
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=10000)
+    calendar_id: int | None = None
+    organizer_zone_id: str = Field(default="FIC-ALPHA", max_length=64)
+
+
+class DraftCreateEvent(BaseModel):
+    calendar_id: int | None = None

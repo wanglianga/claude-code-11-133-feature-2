@@ -14,16 +14,18 @@ from sqlalchemy import text
 from . import calendar_service as svc
 from .config import settings
 from .database import engine, init_db
-from .routers import auth, calendars, calendar_view, events, operations, tz as tz_router
+from .routers import auth, calendars, calendar_view, events, operations, scheduling, tz as tz_router
 from . import tzengine
 
 app = FastAPI(
     title="Fictional TZ Calendar API",
     description=(
         "跨地区多时区日历：虚构偏移表驱动的本地/UTC 换算、零解拒绝与两解选择、"
-        "按显示区本地日切片、区间分栏布局、冲突提示、乐观修订与操作号幂等。"
+        "按显示区本地日切片、区间分栏布局、冲突提示、乐观修订与操作号幂等；"
+        "以及共同空闲建议（源时区工作窗跨午夜换算、冻结修订忙闲授权、网格枚举、"
+        "罚分排名、草稿提交前复核、授权撤回清缓存与隐私字段最小化）。"
     ),
-    version="1.0.0",
+    version="1.1.0",
 )
 
 
@@ -47,6 +49,7 @@ app.include_router(tz_router.router)
 app.include_router(events.router)
 app.include_router(calendar_view.router)
 app.include_router(operations.router)
+app.include_router(scheduling.router)
 
 
 @app.on_event("startup")

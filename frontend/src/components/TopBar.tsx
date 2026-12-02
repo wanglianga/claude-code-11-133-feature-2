@@ -1,7 +1,7 @@
 import type { OffsetTable, UserInfo } from '../api/client';
 import { formatDateCN, todayStr, weekRangeLabel } from '../utils/date';
 
-export type ViewMode = 'day' | 'week';
+export type ViewMode = 'day' | 'week' | 'schedule';
 
 interface Props {
   user: UserInfo;
@@ -43,8 +43,12 @@ export default function TopBar(p: Props) {
         <button className={p.view === 'week' ? 'active' : ''} onClick={() => p.onViewChange('week')}>
           周视图
         </button>
+        <button className={p.view === 'schedule' ? 'active' : ''} onClick={() => p.onViewChange('schedule')}>
+          🤝 共同空闲
+        </button>
       </div>
 
+      {p.view !== 'schedule' && (
       <div className="nav-group">
         <button className="icon-btn" title="上一段" onClick={p.onPrev}>‹</button>
         <button className="btn ghost sm" onClick={p.onToday}>今天</button>
@@ -61,9 +65,11 @@ export default function TopBar(p: Props) {
           {p.cursor === todayStr() ? ' · 今天' : ''}
         </span>
       </div>
+      )}
 
       <div className="topbar-spacer" />
 
+      {p.view !== 'schedule' && (
       <div className="zone-select-wrap">
         <label htmlFor="zone-select">显示时区</label>
         <select
@@ -80,6 +86,7 @@ export default function TopBar(p: Props) {
           ))}
         </select>
       </div>
+      )}
 
       <div className="user-chip">
         <div className="avatar">{p.user.display_name.slice(0, 1)}</div>

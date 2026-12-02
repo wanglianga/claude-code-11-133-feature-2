@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -339,6 +340,312 @@ def main() -> int:
         # ---------- 清理临时日历（级联删除其事件） ----------
         r_delcal = api.delete(f"/api/calendars/{cid}", headers=h)
         check("临时日历清理（级联删除）", r_delcal.status_code == 200)
+
+        # ===================================================================
+        # 7. 共同空闲建议（feature-2）：交集/排名/工作窗/冻结忙闲/草稿复核/撤回/泄露
+        # ===================================================================
+        def login_uname(uname: str):
+            rr = api.post("/api/auth/login", json={"username": uname, "password": PASSWORD})
+            return rr.json() if rr.status_code == 200 else None
+
+        bo_auth = login_uname("bo")
+        chen_auth = login_uname("chen")
+        check("排程验证：bo/chen 授权同事令牌可用", bo_auth is not None and chen_auth is not None)
+        bh = {"Authorization": f"Bearer {bo_auth['token']}"}
+        chh = {"Authorization": f"Bearer {chen_auth['token']}"}
+        bo_id, chen_id = bo_auth["user"]["id"], chen_auth["user"]["id"]
+
+        def register_tmp(uname: str, display: str):
+            rr = api.post("/api/auth/register",
+                          json={"username": uname, "display_name": display, "password": "test123456"})
+            assert rr.status_code == 200, rr.text
+            data = rr.json()
+            return data["user"], {"Authorization": f"Bearer {data['token']}"}
+
+        def no_banned_keys(obj, banned=("title", "description", "event_uid", "calendar_id", "summary")):
+            bad = []
+
+            def walk(x):
+                if isinstance(x, dict):
+                    bad.extend(k for k in x.keys() if k in banned)
+                    for v in x.values():
+                        walk(v)
+                elif isinstance(x, list):
+                    for v in x:
+                        walk(v)
+
+            walk(obj)
+            return not bad, bad
+
+        # ---- 7.1 种子排程数据：周稀疏忙段 + 跨午夜工作窗 + 部分覆盖 ----
+        r = api.get("/api/scheduling/requests", headers=h)
+        sreqs = r.json().get("requests", []) if r.is_success else []
+        weekly = next((q for q in sreqs if q.get("seed_key") == "seed-sched-weekly"), None)
+        anchor = next((q for q in sreqs if q.get("seed_key") == "seed-sched-anchor-pending"), None)
+        check("排程：种子征询 2 个（周场景 + 端点规则）",
+              r.status_code == 200 and len(sreqs) == 2 and weekly is not None and anchor is not None,
+              f"ids={[q['id'] for q in sreqs]}")
+
+        wp = {p["client_key"]: p for p in (weekly or {}).get("participants", [])}
+        bo_windows = wp.get("bo", {}).get("work_windows_utc", [])
+        chen_windows = wp.get("chen", {}).get("work_windows_utc", [])
+        check("排程：Bo 六段工作窗（工作日+周六，Gamma 换算）、Chen 含跨午夜夜班 [8520,9000)",
+              wp.get("bo", {}).get("work_status") == "confirmed" and len(bo_windows) == 6
+              and wp.get("chen", {}).get("work_status") == "confirmed"
+              and [8520, 9000] in chen_windows
+              and [7080, 7560] not in chen_windows,  # 01-06 22:00->01-07 06:00 实为 [8520,9000)
+              f"bo={bo_windows} chen_night={[w for w in chen_windows if w[0] in (8520, 7080)]}")
+        check("排程：种子忙闲冻结摘要（Bo r9 覆盖 [5760,12960) 部分周 / Chen r5 整周 [5760,15840)）",
+              wp.get("bo", {}).get("busy_feed", {}).get("revision") == 9
+              and wp["bo"]["busy_feed"]["coverage_end_utc_min"] == 12960
+              and wp["chen"]["busy_feed"]["revision"] == 5
+              and wp["chen"]["busy_feed"]["coverage_end_utc_min"] == 15840
+              and wp["bo"]["busy_feed"]["interval_count"] == 6
+              and wp["chen"]["busy_feed"]["interval_count"] == 5)
+
+        r = api.post(f"/api/scheduling/requests/{weekly['id']}/suggest", headers=h, json={"top_n": 50})
+        wk = r.json() if r.is_success else {}
+        wk_starts = [c["start_utc_min"] for c in wk.get("candidates", [])]
+        unknown_starts = sorted(c["start_utc_min"] for c in wk.get("candidates", []) if c.get("coverage_unknown"))
+        check("排程：种子周枚举 669 网格点 / 21 可行（一周稀疏忙段已剔除 50 点）",
+              r.status_code == 200 and wk.get("stats", {}).get("grid_points") == 669
+              and wk.get("total_valid") == 21 and wk.get("returned") == 21,
+              f"stats={wk.get('stats')}")
+        check("排程：部分覆盖未知——周六共同窗 5 个候选落在 Bo 覆盖外并标记",
+              unknown_starts == [13860, 13875, 13890, 13905, 13920], str(unknown_starts))
+
+        bf_bo = api.get(f"/api/scheduling/busy-free/{bo_id}", headers=h).json()
+        bf_chen = api.get(f"/api/scheduling/busy-free/{chen_id}", headers=h).json()
+        busy_owner = {bo_id: bf_bo["intervals"], chen_id: bf_chen["intervals"]}
+        owner_by_pid = {s["participant_id"]: s["owner_id"] for s in wk.get("snapshots", [])}
+        pid_by_label = {w["label"]: w["participant_id"] for w in wk.get("work", [])}
+        inv_bad = []
+        for c in wk.get("candidates", []):
+            for p in c["persons"]:
+                if p["work_window_hit_utc"] is None or p["busy_overlaps"]:
+                    inv_bad.append(f"detail {c['start_utc_min']}/{p['label']}")
+                owner = owner_by_pid.get(pid_by_label.get(p["label"]))
+                for b in busy_owner.get(owner, []):
+                    if c["start_utc_min"] < b["end_utc_min"] and b["start_utc_min"] < c["end_utc_min"]:
+                        inv_bad.append(f"overlap {c['start_utc_min']} vs {b['segment_key']}")
+        check("排程：周候选独立复核——整场在确认工作窗内且与 11 个稀疏忙段零交叠（半开）",
+              not inv_bad, "; ".join(inv_bad[:5]))
+        c8520 = next((c for c in wk.get("candidates", []) if c["start_utc_min"] == 8520), None)
+        chen_8520 = next((p for p in (c8520 or {}).get("persons", []) if p["label"].startswith("Chen")), None)
+        check("排程：跨午夜夜班候选 8520（Chen 当地 2026-01-06 22:00）命中晚班罚分 5",
+              c8520 is not None and chen_8520 is not None
+              and chen_8520["local_label"] == "2026-01-06 22:00" and chen_8520["penalty"] == 5,
+              str(chen_8520 and {k: chen_8520[k] for k in ("local_label", "penalty", "local_minute_of_day")}))
+        rank_keys = [(c["penalty_total"], c["start_utc_min"]) for c in wk.get("candidates", [])]
+        check("排程：候选严格按（罚分总和, UTC 起点）升序", rank_keys == sorted(rank_keys), str(rank_keys[:8]))
+
+        # ---- 7.2 题目 A/B 精确例子（HTTP 全链路） ----
+        ab_body = {
+            "title": f"验证AB教学例-{run_id}",
+            "search_start_utc_min": 0, "search_end_utc_min": 120,
+            "duration_min": 30, "grid_min": 15, "top_n": 10,
+            "participants": [
+                {"client_key": "A", "label": "A", "source_zone_id": "FIC-BETA",
+                 "work_intervals": [{"start_date": "2026-01-01", "start_min": 420, "end_min": 540}],
+                 "penalty_table": []},
+                {"client_key": "B", "label": "B", "source_zone_id": "FIC-GAMMA",
+                 "work_intervals": [{"start_date": "2025-12-31", "start_min": 1170, "end_min": 1230}],
+                 "penalty_table": []},
+            ],
+        }
+        r = api.post("/api/scheduling/requests", headers=h, json=ab_body)
+        check("排程：A/B 示例征询创建成功(201)", r.status_code == 201, r.text[:160])
+        ab_rid = r.json()["request"]["id"]
+        r = api.post(f"/api/scheduling/requests/{ab_rid}/suggest", headers=h, json={"top_n": 10})
+        ab_res = r.json() if r.is_success else {}
+        ab_starts = [c["start_utc_min"] for c in ab_res.get("candidates", [])]
+        check("排程：例子 A[0,120)∩B[30,90)、30 分/网格 15 → 候选恰为 30/45/60（75 越 B 终点）",
+              r.status_code == 200 and ab_starts == [30, 45, 60], str(ab_starts))
+        ab_sid = ab_res.get("suggestion_id")
+        loc30 = {p["label"]: p["local_label"] for p in ab_res["candidates"][0]["persons"]}
+        check("排程：候选逐人当地时间按各自源时区（A=Alpha 轴外 Beta 07:30；B=Gamma 前一日 19:30）",
+              loc30 == {"A": "2026-01-01 07:30", "B": "2025-12-31 19:30"}, str(loc30))
+        rq = api.get(f"/api/scheduling/suggestions/{ab_sid}", headers=h)
+        check("排程：建议缓存可按 suggestion_id 查询且回放一致（查询工作）",
+              rq.status_code == 200
+              and [c["start_utc_min"] for c in rq.json()["result"]["candidates"]] == [30, 45, 60])
+
+        # ---- 7.3 罚分排名（本地开始分钟命中区间表，不按浏览器时区） ----
+        rank_body = json.loads(json.dumps(ab_body))
+        rank_body["title"] = f"验证罚分排名-{run_id}"
+        rank_body["participants"][0]["penalty_table"] = [
+            {"start_min": 0, "end_min": 460, "penalty": 0},
+            {"start_min": 460, "end_min": 470, "penalty": 4},
+            {"start_min": 470, "end_min": 1440, "penalty": 0},
+        ]
+        rank_body["participants"][1]["penalty_table"] = [
+            {"start_min": 0, "end_min": 1190, "penalty": 0},
+            {"start_min": 1190, "end_min": 1440, "penalty": 2},
+        ]
+        rrid = api.post("/api/scheduling/requests", headers=h, json=rank_body).json()["request"]["id"]
+        rr = api.post(f"/api/scheduling/requests/{rrid}/suggest", headers=h, json={}).json()
+        ranked = [(c["start_utc_min"], c["penalty_total"]) for c in rr["candidates"]]
+        check("排程：罚分排名 30→0、60→2(B 当地 20:00 命中晚段)、45→4(A 当地 07:45 命中早段)，顺序 [30,60,45]",
+              ranked == [(30, 0), (60, 2), (45, 4)], str(ranked))
+
+        # ---- 7.4 端点规则种子征询：零解待核 / 两解需策略 ----
+        ra = api.post(f"/api/scheduling/requests/{anchor['id']}/suggest", headers=h, json={}).json()
+        codes = sorted(i["code"] for w in ra.get("work", []) for i in w.get("issues", []))
+        fold_issue = next((i for w in ra.get("work", []) for i in w.get("issues", [])
+                           if i["code"] == "ENDPOINT_AMBIGUOUS"), None)
+        check("排程：零解/两解端点工作窗直接标资料待核，整单无候选且不自动拉长范围",
+              ra.get("candidates") == [] and codes == ["ENDPOINT_AMBIGUOUS", "ENDPOINT_NONEXISTENT"], str(codes))
+        check("排程：两解端点（Alpha 本地 06:00）候选 UTC 240/300，须本人明确早/晚策略",
+              fold_issue is not None and [c["utc_min"] for c in fold_issue["candidates"]] == [240, 300])
+
+        # ---- 7.5 忙闲接口字段最小化 + 授权边界 ----
+        r = api.get(f"/api/scheduling/busy-free/{bo_id}", headers=h)
+        feed = r.json() if r.is_success else {}
+        ok_keys, bad_keys = no_banned_keys(feed)
+        check("排程：已授权忙闲接口只返回冻结修订/覆盖/区间，递归无标题等私密字段",
+              r.status_code == 200 and feed.get("revision") == 9 and ok_keys
+              and all(set(b.keys()) == {"segment_key", "start_utc_min", "end_utc_min"}
+                      for b in feed.get("intervals", [])),
+              f"bad={bad_keys} keys={list(feed.keys())}")
+        stranger, sh = register_tmp(f"verify_stranger_{run_id}", "验证陌生人")
+        rs = api.get(f"/api/scheduling/busy-free/{bo_id}", headers=sh)
+        check("排程：无授权账号读取他人忙闲 403 BUSY_FORBIDDEN",
+              rs.status_code == 403 and rs.json()["detail"]["error"] == "BUSY_FORBIDDEN")
+
+        # ---- 7.6 提交前新增忙会：复核失效 -> 拒绝创建 -> 移除后成功（独立临时同事，不污染种子） ----
+        vcol, vch = register_tmp(f"verify_col_{run_id}", "验证同事 Col")
+        g = api.post("/api/scheduling/grants", headers=vch, json={"grantee_username": "ana"})
+        tgid = g.json()["grant"]["id"]
+        rc = api.put("/api/scheduling/busy-coverage", headers=vch,
+                     json={"coverage_start_utc_min": 0, "coverage_end_utc_min": 200000})
+        check("排程：临时同事授权 ana 并设置覆盖（覆盖写入修订 r1）",
+              g.status_code == 201 and rc.status_code == 200 and rc.json()["revision"] == 1, f"gid={tgid}")
+
+        sched_cal = api.post("/api/calendars", headers=h,
+                             json={"name": f"验证排程日历-{run_id}", "color": "#7c3aed"}).json()["calendar"]
+        scid = sched_cal["id"]
+        flow_body = {
+            "title": f"验证复核流-{run_id}", "search_start_utc_min": 0, "search_end_utc_min": 120,
+            "duration_min": 30, "grid_min": 15, "top_n": 10,
+            "participants": [{"client_key": "vcol", "label": "验证同事", "source_zone_id": "FIC-BETA",
+                              "user_id": vcol["id"], "grant_id": tgid,
+                              "work_intervals": [{"start_date": "2026-01-01", "start_min": 420, "end_min": 540}],
+                              "penalty_table": []}],
+        }
+        frid = api.post("/api/scheduling/requests", headers=h, json=flow_body).json()["request"]["id"]
+        fsug = api.post(f"/api/scheduling/requests/{frid}/suggest", headers=h, json={}).json()
+        fsid = fsug["suggestion_id"]
+        check("排程：复核流建议含候选起点 45（会议 [45,75)）",
+              45 in [c["start_utc_min"] for c in fsug["candidates"]])
+        draft = api.post("/api/scheduling/drafts", headers=h, json={
+            "suggestion_id": fsid, "start_utc_min": 45,
+            "title": f"验证邀请草稿-{run_id}", "calendar_id": scid}).json()["draft"]
+        did = draft["id"]
+        rv1 = api.post(f"/api/scheduling/drafts/{did}/revalidate", headers=h).json()["revalidation"]
+        check("排程：草稿首次复核通过且修订与建议基线一致",
+              rv1["ok"] is True and rv1["checks"][0]["revision_changed"] is False)
+
+        new_key = f"verify-newbusy-{run_id}"
+        rb = api.post("/api/scheduling/busy-blocks", headers=vch,
+                      json={"start_utc_min": 45, "end_utc_min": 75, "segment_key": new_key})
+        check("排程：提交前同事新增一条与候选完全重叠的忙会（修订 r2）",
+              rb.status_code == 201 and rb.json()["revision"] == 2)
+        rv2 = api.post(f"/api/scheduling/drafts/{did}/revalidate", headers=h).json()["revalidation"]
+        chk0 = rv2["checks"][0]
+        check("排程：重新核忙闲发现修订变化，明确展示哪位哪个区段失效",
+              rv2["ok"] is False and rv2["revision_changed_any"] is True
+              and chk0["state"] == "busy_segment_conflict"
+              and [s["segment_key"] for s in chk0["overlapping_segments"]] == [new_key]
+              and chk0["overlapping_segments"][0]["start_utc_min"] == 45
+              and "验证同事" in chk0["label"],
+              str([(c["label"], c["state"], [s["segment_key"] for s in c["overlapping_segments"]]) for c in rv2["checks"]]))
+        rc_create = api.post(f"/api/scheduling/drafts/{did}/create-event", headers=h, json={})
+        check("排程：失效状态下正式创建被拒 409 DRAFT_REVALIDATION_FAILED 且不写日历",
+              rc_create.status_code == 409
+              and rc_create.json()["detail"]["error"] == "DRAFT_REVALIDATION_FAILED"
+              and rc_create.json()["detail"]["revalidation"]["ok"] is False
+              and api.get("/api/events", headers=h, params={"calendar_id": scid}).json()["events"] == []
+              and api.get("/api/events", headers=vch).json()["events"] == [])
+
+        api.delete(f"/api/scheduling/busy-blocks/{new_key}", headers=vch)
+        rv3 = api.post(f"/api/scheduling/drafts/{did}/revalidate", headers=h).json()["revalidation"]
+        check("排程：移除冲突忙段后复核恢复通过（修订漂移仍被标记但无失效区段）",
+              rv3["ok"] is True and rv3["revision_changed_any"] is True)
+        rc_ok = api.post(f"/api/scheduling/drafts/{did}/create-event", headers=h, json={})
+        created = rc_ok.json() if rc_ok.is_success else {}
+        check("排程：复核通过后正式创建成功，事件落在组织者临时日历且草稿回写 uid",
+              rc_ok.status_code == 201
+              and created.get("event", {}).get("start_utc_min") == 45
+              and created["event"]["end_utc_min"] == 75
+              and created["draft"]["status"] == "created"
+              and created["draft"]["event_uid"] == created["event"]["uid"]
+              and len(api.get("/api/events", headers=h, params={"calendar_id": scid}).json()["events"]) == 1
+              and api.get("/api/events", headers=vch).json()["events"] == [])
+
+        # ---- 7.7 授权撤回：取消建议及缓存；草稿保留组织者信息但不留他人忙段 ----
+        vrev, vrh = register_tmp(f"verify_rev_{run_id}", "验证撤回同事")
+        rg = api.post("/api/scheduling/grants", headers=vrh, json={"grantee_username": "ana"})
+        rgid = rg.json()["grant"]["id"]
+        api.put("/api/scheduling/busy-coverage", headers=vrh,
+                json={"coverage_start_utc_min": 0, "coverage_end_utc_min": 200000})
+        secret_key = f"verify-revoke-secret-{run_id}"
+        api.post("/api/scheduling/busy-blocks", headers=vrh,
+                json={"start_utc_min": 10, "end_utc_min": 20, "segment_key": secret_key})
+        rev_body = json.loads(json.dumps(ab_body))
+        rev_body["title"] = f"验证撤回流-{run_id}"
+        rev_body["participants"] = [rev_body["participants"][0]]
+        rev_body["participants"][0].update({"label": "撤回同事", "user_id": vrev["id"], "grant_id": rgid})
+        rrid2 = api.post("/api/scheduling/requests", headers=h, json=rev_body).json()["request"]["id"]
+        rsug = api.post(f"/api/scheduling/requests/{rrid2}/suggest", headers=h, json={}).json()
+        rsid = rsug["suggestion_id"]
+        rdid = api.post("/api/scheduling/drafts", headers=h, json={
+            "suggestion_id": rsid, "start_utc_min": 30,
+            "title": f"验证撤回草稿-组织者自填-{run_id}", "calendar_id": scid}).json()["draft"]["id"]
+
+        rrev = api.post(f"/api/scheduling/grants/{rgid}/revoke", headers=vrh)
+        check("排程：授权人撤回成功并级联删除建议缓存",
+              rrev.status_code == 200 and rrev.json()["grant"]["status"] == "revoked"
+              and rrev.json()["deleted_suggestion_caches"] >= 1,
+              f"deleted={rrev.json().get('deleted_suggestion_caches')}")
+        check("排程：撤回后建议缓存查询 404、重新建议 403 GRANT_REVOKED、忙闲接口 403",
+              api.get(f"/api/scheduling/suggestions/{rsid}", headers=h).status_code == 404
+              and api.post(f"/api/scheduling/requests/{rrid2}/suggest", headers=h, json={}).status_code == 403
+              and api.get(f"/api/scheduling/busy-free/{vrev['id']}", headers=h).status_code == 403)
+        rdraft = api.get(f"/api/scheduling/drafts/{rdid}", headers=h)
+        draft_text = rdraft.text
+        check("排程：撤回后草稿仍在并保留组织者自填标题，且不含他人私密忙段键/内容",
+              rdraft.status_code == 200
+              and f"验证撤回草稿-组织者自填-{run_id}" in draft_text
+              and secret_key not in draft_text and "busy_intervals" not in draft_text)
+
+        # ---- 7.8 输入校验 ----
+        bad_grid = api.post("/api/scheduling/requests", headers=h,
+                            json=json.loads(json.dumps(ab_body)) | {"grid_min": 0})
+        bad_window = api.post("/api/scheduling/requests", headers=h,
+                              json=json.loads(json.dumps(ab_body)) | {"search_start_utc_min": 100,
+                                                                     "search_end_utc_min": 10})
+        bad_pen = json.loads(json.dumps(ab_body))
+        bad_pen["participants"][0]["penalty_table"] = [
+            {"start_min": 0, "end_min": 100, "penalty": 1},
+            {"start_min": 50, "end_min": 200, "penalty": 2}]
+        bad_pen_status = api.post("/api/scheduling/requests", headers=h, json=bad_pen)
+        bad_zone = json.loads(json.dumps(ab_body))
+        bad_zone["participants"][0]["source_zone_id"] = "FIC-NOPE"
+        check("排程：非法输入被拒（网格 0→422、窗倒置→422 SEARCH_WINDOW_INVALID、罚分重叠→422、未知时区→400）",
+              bad_grid.status_code == 422
+              and bad_window.status_code == 422
+              and bad_window.json()["detail"]["error"] == "SEARCH_WINDOW_INVALID"
+              and bad_pen_status.status_code == 422
+              and bad_pen_status.json()["detail"]["error"] == "PENALTY_TABLE_INVALID"
+              and api.post("/api/scheduling/requests", headers=h, json=bad_zone).status_code == 400)
+
+        # ---- 7.9 临时排程数据清理（征询级联；临时日历级联其事件/草稿） ----
+        for tmp_rid in (ab_rid, rrid, frid, rrid2):
+            api.delete(f"/api/scheduling/requests/{tmp_rid}", headers=h)
+        r_del_sccal = api.delete(f"/api/calendars/{scid}", headers=h)
+        check("排程：临时征询与排程日历清理（级联建议/草稿/事件）",
+              r_del_sccal.status_code == 200
+              and api.get(f"/api/scheduling/requests/{ab_rid}", headers=h).status_code == 404)
 
     return _write_report(run_id)
 

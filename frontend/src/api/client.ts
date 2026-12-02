@@ -171,6 +171,228 @@ export interface MutationResult {
   operation_id?: string;
 }
 
+// ---------------- 共同空闲建议（feature-2） ----------------
+
+export interface PenaltyTier {
+  start_min: number;
+  end_min: number;
+  penalty: number;
+}
+
+export interface WorkInterval {
+  start_date: string;
+  start_min: number;
+  end_date?: string | null;
+  end_min: number;
+  start_choice?: 'earlier' | 'later' | number | null;
+  end_choice?: 'earlier' | 'later' | number | null;
+}
+
+export interface WorkIssue {
+  code: 'ENDPOINT_NONEXISTENT' | 'ENDPOINT_AMBIGUOUS';
+  endpoint: 'start' | 'end';
+  date: string;
+  minute_of_day: number;
+  local_min: number;
+  message: string;
+  candidates?: Candidate[];
+}
+
+export interface BusyFeedSummary {
+  grant_id?: number | null;
+  grant_status: string;
+  owner_id?: number | null;
+  revision?: number | null;
+  coverage_start_utc_min?: number | null;
+  coverage_end_utc_min?: number | null;
+  interval_count?: number;
+}
+
+export interface SchedParticipant {
+  id: number;
+  client_key: string;
+  user_id: number | null;
+  grant_id: number | null;
+  label: string;
+  source_zone_id: string;
+  work_intervals: WorkInterval[];
+  penalty_table: PenaltyTier[];
+  work_status: 'confirmed' | 'pending_verification' | string;
+  work_windows_utc: number[][];
+  work_issues: WorkIssue[];
+  busy_feed: BusyFeedSummary | null;
+}
+
+export interface SchedRequest {
+  id: number;
+  seed_key?: string | null;
+  title: string;
+  organizer_id: number;
+  search_start_utc_min: number;
+  search_end_utc_min: number;
+  duration_min: number;
+  grid_min: number;
+  top_n: number;
+  require_full_coverage: boolean;
+  created_at?: string | null;
+  participants: SchedParticipant[];
+}
+
+export interface ParticipantCandidateDetail {
+  key: string;
+  label: string;
+  source_zone_id: string;
+  utc_start_min: number;
+  local_date: string | null;
+  local_minute_of_day: number | null;
+  local_label: string | null;
+  offset_min: number | null;
+  penalty: number;
+  penalty_match: PenaltyTier | null;
+  work_window_hit_utc: number[] | null;
+  busy_overlaps: Array<{ segment_key: string; start_utc_min: number; end_utc_min: number }>;
+  coverage_inside: boolean;
+}
+
+export interface SchedCandidate {
+  start_utc_min: number;
+  end_utc_min: number;
+  grid_index: number;
+  penalty_total: number;
+  coverage_unknown: boolean;
+  persons: ParticipantCandidateDetail[];
+}
+
+export interface SchedSnapshot {
+  participant_id: number;
+  client_key: string;
+  label: string;
+  user_id: number | null;
+  grant_id: number | null;
+  grant_status: string;
+  owner_id: number | null;
+  revision: number | null;
+  snapshot_hash: string | null;
+  coverage_start_utc_min: number | null;
+  coverage_end_utc_min: number | null;
+  busy_interval_count: number;
+}
+
+export interface SchedWorkSummary {
+  participant_id: number;
+  label: string;
+  source_zone_id: string;
+  work_status: string;
+  windows_utc: number[][];
+  issues: WorkIssue[];
+}
+
+export interface SuggestionResult {
+  suggestion_id?: number;
+  candidates: SchedCandidate[];
+  total_valid: number;
+  returned: number;
+  stats: Record<string, number>;
+  sort: string[];
+  request: {
+    id: number;
+    title: string;
+    search_start_utc_min: number;
+    search_end_utc_min: number;
+    duration_min: number;
+    grid_min: number;
+    top_n: number;
+    require_full_coverage: boolean;
+  };
+  snapshots: SchedSnapshot[];
+  work: SchedWorkSummary[];
+  generated_at?: string;
+}
+
+export interface BusyFreeFeed {
+  owner: { id: number; username: string; display_name: string };
+  revision: number;
+  coverage_start_utc_min: number | null;
+  coverage_end_utc_min: number | null;
+  intervals: Array<{ segment_key: string; start_utc_min: number; end_utc_min: number }>;
+  field_policy: string;
+}
+
+export interface BusyGrantInfo {
+  id: number;
+  grantor_id: number;
+  grantee_id: number;
+  grantor_username?: string | null;
+  grantor_display_name?: string | null;
+  grantee_username?: string | null;
+  grantee_display_name?: string | null;
+  status: 'active' | 'revoked' | string;
+  created_at?: string | null;
+  revoked_at?: string | null;
+  seed_key?: string | null;
+}
+
+export interface RevalidationCheck {
+  key: string;
+  label: string;
+  source_zone_id: string;
+  grant_status: string;
+  baseline_revision: number | null;
+  current_revision: number | null;
+  revision_changed: boolean;
+  work_ok: boolean;
+  overlapping_segments: Array<{ segment_key: string; start_utc_min: number; end_utc_min: number }>;
+  coverage_ok: boolean;
+  state: string;
+  message?: string;
+}
+
+export interface RevalidationReport {
+  ok: boolean;
+  start_utc_min: number;
+  end_utc_min: number;
+  revision_changed_any: boolean;
+  checks: RevalidationCheck[];
+}
+
+export interface SchedDraft {
+  id: number;
+  request_id: number | null;
+  suggestion_id: number | null;
+  organizer_id: number;
+  calendar_id: number | null;
+  title: string;
+  description: string;
+  organizer_zone_id: string;
+  start_utc_min: number;
+  end_utc_min: number;
+  duration_min: number;
+  status: 'draft' | 'invalidated' | 'created' | string;
+  event_uid: string | null;
+  last_check: { ok: boolean; revision_changed_any: boolean; checked_at: string; checks: unknown[] } | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface SchedRequestCreateBody {
+  title: string;
+  search_start_utc_min: number;
+  search_end_utc_min: number;
+  duration_min: number;
+  grid_min: number;
+  top_n?: number;
+  require_full_coverage?: boolean;
+  participants: Array<{
+    client_key?: string;
+    user_id?: number | null;
+    grant_id?: number | null;
+    label: string;
+    source_zone_id: string;
+    work_intervals: WorkInterval[];
+    penalty_table?: PenaltyTier[];
+  }>;
+}
+
 export class ApiClientError extends Error {
   status: number;
   detail: unknown;
@@ -308,4 +530,80 @@ export const api = {
       `/calendar/day-layout?${p.toString()}`,
     );
   },
+
+  // ---- 共同空闲建议 ----
+  schedRequests: () => request<{ requests: SchedRequest[] }>('GET', '/scheduling/requests'),
+  schedRequest: (id: number) => request<{ request: SchedRequest }>('GET', `/scheduling/requests/${id}`),
+  createSchedRequest: (body: SchedRequestCreateBody) =>
+    request<{ request: SchedRequest }>('POST', '/scheduling/requests', body),
+  deleteSchedRequest: (id: number) =>
+    request<{ ok: boolean; deleted_request_id: number }>('DELETE', `/scheduling/requests/${id}`),
+  suggest: (requestId: number, opts?: { top_n?: number; require_full_coverage?: boolean }) =>
+    request<SuggestionResult>('POST', `/scheduling/requests/${requestId}/suggest`, opts ?? {}),
+  schedSuggestion: (id: number) =>
+    request<{ suggestion_id: number; request_id: number; created_at: string; result: SuggestionResult }>(
+      'GET',
+      `/scheduling/suggestions/${id}`,
+    ),
+
+  schedGrants: () => request<{ grants: BusyGrantInfo[] }>('GET', '/scheduling/grants'),
+  createGrant: (granteeUsername: string) =>
+    request<{ grant: BusyGrantInfo }>('POST', '/scheduling/grants', { grantee_username: granteeUsername }),
+  revokeGrant: (grantId: number) =>
+    request<{ ok: boolean; grant: BusyGrantInfo; deleted_suggestion_caches: number }>(
+      'POST',
+      `/scheduling/grants/${grantId}/revoke`,
+    ),
+
+  busyFree: (ownerId: number) => request<BusyFreeFeed>('GET', `/scheduling/busy-free/${ownerId}`),
+  busyBlocks: () =>
+    request<{
+      owner_id: number;
+      revision: number;
+      coverage_start_utc_min: number | null;
+      coverage_end_utc_min: number | null;
+      blocks: Array<{ segment_key: string; start_utc_min: number; end_utc_min: number }>;
+    }>('GET', '/scheduling/busy-blocks'),
+  addBusyBlock: (body: { start_utc_min: number; end_utc_min: number; segment_key?: string }) =>
+    request<{ block: { segment_key: string; start_utc_min: number; end_utc_min: number }; revision: number }>(
+      'POST',
+      '/scheduling/busy-blocks',
+      body,
+    ),
+  deleteBusyBlock: (segmentKey: string) =>
+    request<{ ok: boolean; segment_key: string; revision: number }>(
+      'DELETE',
+      `/scheduling/busy-blocks/${encodeURIComponent(segmentKey)}`,
+    ),
+  setBusyCoverage: (body: { coverage_start_utc_min: number | null; coverage_end_utc_min: number | null }) =>
+    request<{ coverage_start_utc_min: number | null; coverage_end_utc_min: number | null; revision: number }>(
+      'PUT',
+      '/scheduling/busy-coverage',
+      body,
+    ),
+
+  schedDrafts: () => request<{ drafts: SchedDraft[] }>('GET', '/scheduling/drafts'),
+  createSchedDraft: (body: {
+    suggestion_id: number;
+    start_utc_min: number;
+    title: string;
+    description?: string;
+    calendar_id?: number | null;
+    organizer_zone_id?: string;
+  }) => request<{ draft: SchedDraft }>('POST', '/scheduling/drafts', body),
+  schedDraft: (id: number) => request<{ draft: SchedDraft }>('GET', `/scheduling/drafts/${id}`),
+  revalidateDraft: (id: number) =>
+    request<{ draft: SchedDraft; revalidation: RevalidationReport }>(
+      'POST',
+      `/scheduling/drafts/${id}/revalidate`,
+      {},
+    ),
+  createEventFromDraft: (id: number, calendarId?: number | null) =>
+    request<{ draft: SchedDraft; event: EventInfo; revalidation: RevalidationReport; idempotent?: boolean }>(
+      'POST',
+      `/scheduling/drafts/${id}/create-event`,
+      { calendar_id: calendarId ?? null },
+    ),
+  deleteSchedDraft: (id: number) =>
+    request<{ ok: boolean; deleted_draft_id: number }>('DELETE', `/scheduling/drafts/${id}`),
 };

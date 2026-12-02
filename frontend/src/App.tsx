@@ -26,6 +26,7 @@ import CalendarGrid from './components/CalendarGrid';
 import EventModal, { type ModalState } from './components/EventModal';
 import AmbiguousChoiceDialog from './components/AmbiguousChoiceDialog';
 import Diagnostics, { type DiffRecord } from './components/Diagnostics';
+import SchedulePlanner from './components/SchedulePlanner';
 
 interface Toast {
   id: number;
@@ -365,6 +366,16 @@ export default function App() {
         />
 
         <main className="content">
+          {view === 'schedule' && user && table ? (
+            <SchedulePlanner
+              user={user}
+              table={table}
+              calendars={calendars}
+              notify={notify}
+              onEventCreated={() => void loadGrid()}
+            />
+          ) : (
+            <>
           <div className="content-head">
             <h2>{view === 'day' ? formatDateCN(gridStart) : `周视图 · ${weekRangeLabel(weekStart, 7)}`}</h2>
             <span className="meta">
@@ -390,6 +401,8 @@ export default function App() {
           />
 
           {diagOpen && <Diagnostics grid={grid} lastDiff={lastDiff} onClose={() => setDiagOpen(false)} />}
+            </>
+          )}
         </main>
       </div>
 
